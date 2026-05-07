@@ -1,9 +1,15 @@
 package org.example;
 
-import java.io.IOException;
-import java.util.*;
+import java.util.Random;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * Свободная касса. В ресторане быстрого обслуживания есть несколько
+ * касс. Посетители стоят в очереди в конкретную кассу, но могут перейти
+ * в другую очередь при уменьшении или исчезновении там очереди
+ */
 
 /**
  * Посетитель ресторана – поток, который выбирает кассу и встаёт в очередь.
@@ -13,7 +19,7 @@ class Customer implements Runnable {
     private final int id;
     private final CashRegister[] registers;
     private final Random random = new Random();
-    private volatile boolean isBeingServed = false;
+    private volatile boolean isBeingServed = false; // флаг: обслуживается ли уже
 
     public Customer(CashRegister[] registers) {
         this.id = idGenerator.getAndIncrement();
@@ -35,48 +41,41 @@ class Customer implements Runnable {
     @Override
     public void run() {
         try {
+            // Посетитель сначала встаёт в очередь к случайной кассе
             int chosen = random.nextInt(registers.length);
             registers[chosen].addCustomer(this);
-            Simulation.drawScene(registers);
             System.out.println("Посетитель " + id + " встал в очередь кассы " + (chosen + 1));
-            Simulation.waitForEnter();
 
-            Thread.sleep(ThreadLocalRandom.current().nextInt(50, 200));
+            // Имитация времени, в течение которого посетитель может перейти в другую очередь
+            TimeUnit.MILLISECONDS.sleep(ThreadLocalRandom.current().nextInt(50, 200));
 
+            // Если уже начали обслуживать – переход невозможен
             if (!isBeingServed) {
-                // Поиск самой короткой очереди
+                // Проверяем, не стала ли другая касса свободнее
                 int best = chosen;
-                int minSize = registers[chosen].getQueueSize();
+                int minQueueSize = registers[chosen].getQueueSize();
                 for (int i = 0; i < registers.length; i++) {
-                    int sz = registers[i].getQueueSize();
-                    if (sz < minSize) {
-                        minSize = sz;
+                    int size = registers[i].getQueueSize();
+                    if (size < minQueueSize) {
+                        minQueueSize = size;
                         best = i;
                     }
                 }
                 if (best != chosen) {
+                    // Пытаемся удалить себя из очереди старой кассы
                     boolean removed = registers[chosen].removeCustomer(this);
                     if (removed) {
                         registers[best].addCustomer(this);
-                        Simulation.drawScene(registers);
                         System.out.println("Посетитель " + id + " перешёл из кассы " + (chosen + 1) +
-                                " в кассу " + (best + 1) + " (очередь: " + minSize + ")");
-                        Simulation.waitForEnter();
+                                " в кассу " + (best + 1) + " (очередь: " + minQueueSize + ")");
                     } else {
-                        Simulation.drawScene(registers);
                         System.out.println("Посетитель " + id + " не смог перейти (уже обслуживается)");
-                        Simulation.waitForEnter();
                     }
-                } else {
-                    Simulation.drawScene(registers);
-                    System.out.println("Посетитель " + id + " остался в кассе " + (chosen + 1));
-                    Simulation.waitForEnter();
                 }
             } else {
-                Simulation.drawScene(registers);
                 System.out.println("Посетитель " + id + " пропустил переход (уже в обслуживании)");
-                Simulation.waitForEnter();
             }
+            // Посетитель теперь в очереди и будет обслужен кассой
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -90,6 +89,7 @@ class CashRegister {
     private final int id;
     private final BlockingQueue<Customer> queue = new LinkedBlockingQueue<>();
     private volatile boolean isWorking = true;
+    private final Object queueLock = new Object();
 
     public CashRegister(int id) {
         this.id = id;
@@ -100,35 +100,25 @@ class CashRegister {
     }
 
     public boolean removeCustomer(Customer customer) {
-        return queue.remove(customer);
+        synchronized (queueLock) {
+            return queue.remove(customer); // возвращает true, если элемент был удалён
+        }
     }
 
     public int getQueueSize() {
         return queue.size();
     }
 
-    public List<Customer> getQueueCopy() {
-        return new ArrayList<>(queue);
-    }
-
     public void startWorking(ExecutorService executor) {
         executor.submit(() -> {
             while (isWorking) {
                 try {
-                    Customer customer = queue.take();
+                    Customer customer = queue.take(); // ждём клиента
+                    // Помечаем, что клиент начал обслуживаться
                     customer.setBeingServed(true);
-                    synchronized (System.out) {
-                        Simulation.drawScene(registersSupplier());
-                        System.out.println("Касса " + id + " обслуживает посетителя " + customer.getId());
-                        Simulation.waitForEnter();
-                    }
-                    Thread.sleep(ThreadLocalRandom.current().nextInt(100, 300));
-                    customer.setBeingServed(false); // освобождаем
-                    synchronized (System.out) {
-                        Simulation.drawScene(registersSupplier());
-                        System.out.println("Касса " + id + " закончила обслуживание " + customer.getId());
-                        Simulation.waitForEnter();
-                    }
+                    System.out.println("Касса " + id + " обслуживает посетителя " + customer.getId());
+                    TimeUnit.MILLISECONDS.sleep(ThreadLocalRandom.current().nextInt(20, 100));
+                    System.out.println("Касса " + id + " закончила обслуживание " + customer.getId());
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -137,97 +127,53 @@ class CashRegister {
         });
     }
 
-    // Костыль для доступа к массиву касс внутри потока (передадим через замыкание)
-    private CashRegister[] registersSupplier() {
-        return Simulation.registers;
-    }
-
     public void stop() {
         isWorking = false;
     }
 }
 
 /**
- * Главный класс – управляет симуляцией и отрисовкой.
+ * Главный класс – моделирует работу ресторана со свободными кассами.
  */
-public class Simulation {
-    public static CashRegister[] registers;
-
-    private static final Object printLock = new Object();
-
-    public static void drawScene(CashRegister[] regs) {
-        synchronized (printLock) {
-            clearConsole();
-            System.out.println("=== РЕСТОРАН БЫСТРОГО ОБСЛУЖИВАНИЯ ===\n");
-            for (int i = 0; i < regs.length; i++) {
-                System.out.println("+------------+   Касса " + (i + 1) + "   +------------+");
-                System.out.print("| Очередь: ");
-                List<Customer> q = regs[i].getQueueCopy();
-                if (q.isEmpty()) {
-                    System.out.print("пусто");
-                } else {
-                    for (Customer c : q) {
-                        System.out.print(c.getId() + " ");
-                    }
-                }
-                System.out.println("   |");
-                System.out.println("+------------+------------+------------+");
-                System.out.println();
-            }
-        }
-    }
-
-    private static void clearConsole() {
-        try {
-            final String os = System.getProperty("os.name");
-            if (os.contains("Windows")) {
-                new ProcessBuilder("cmd", "/c", "cls").inheritIO().start().waitFor();
-            } else {
-                System.out.print("\033[H\033[2J");
-                System.out.flush();
-            }
-        } catch (Exception e) {
-            // Если не удалось очистить – просто пропустим
-        }
-    }
-
-    public static void waitForEnter() {
-        System.out.print("\nНажмите Enter для продолжения...");
-        try {
-            while (System.in.read() != '\n') {}
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
+public class Main {
+    private static void slowPrint(String msg) throws InterruptedException {
+        System.out.println(msg);
+        Thread.sleep(15); // небольшая задержка для удобства чтения
     }
 
     public static void main(String[] args) throws InterruptedException {
         final int CASH_REGISTERS_COUNT = 3;
-        final int CUSTOMERS_COUNT = 5;
+        final int CUSTOMERS_COUNT = 20;
 
-        registers = new CashRegister[CASH_REGISTERS_COUNT];
+        CashRegister[] registers = new CashRegister[CASH_REGISTERS_COUNT];
         for (int i = 0; i < CASH_REGISTERS_COUNT; i++) {
             registers[i] = new CashRegister(i + 1);
         }
 
         ExecutorService service = Executors.newCachedThreadPool();
 
+        // Запускаем кассы
         for (CashRegister reg : registers) {
             reg.startWorking(service);
         }
 
+        // Создаём посетителей
         for (int i = 0; i < CUSTOMERS_COUNT; i++) {
             new Thread(new Customer(registers)).start();
-            Thread.sleep(200);
+            Thread.sleep(50); // пауза между появлением посетителей
         }
 
-        Thread.sleep(15000);
+        // Даём всем посетителям время обслужиться
+        Thread.sleep(10000);
+
+        // Завершаем работу
         for (CashRegister reg : registers) {
             reg.stop();
         }
         service.shutdownNow();
 
         System.out.println("\nРазработчик: Парамонов С.В.");
-        System.out.println("Дата получения: 28.02.2026");
-        System.out.println("Дата сдачи: 11.03.2026");
+        System.out.println("Дата получения: 25.04.2026");
+        System.out.println("Дата сдачи: 07.05.2026");
     }
 }
